@@ -19,7 +19,7 @@ use tar::Archive;
 
 pub fn get_registry_url() -> String {
     std::env::var("PKGD_REGISTRY_URL")
-        .unwrap_or_else(|_| "http://localhost:9999".to_string())
+        .unwrap_or_else(|_| "https://pkgd.cc".to_string())
         .trim_end_matches('/')
         .to_string()
 }
@@ -1656,7 +1656,7 @@ pub fn generate_keys() -> Result<()> {
     println!("Public key:  {:?}", pub_path);
     println!("\n--- ACTION REQUIRED ---");
     println!(
-        "Please copy the following public key and add it to your account on pkgd.atticl.com:\n"
+        "Please copy the following public key and add it to your account on pkgd.cc:\n"
     );
     println!("{}", pub_hex);
 

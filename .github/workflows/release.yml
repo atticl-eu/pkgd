@@ -18,6 +18,8 @@ jobs:
   build-and-release:
     name: Build Linux Binaries (${{ matrix.target }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
@@ -114,7 +116,7 @@ jobs:
 
       - name: Publish @pkgd/pkgd to pkgd Registry
         env:
-          PKGD_REGISTRY_URL: ${{ vars.PKGD_REGISTRY_URL || 'https://pkgd.atticl.com' }}
+          PKGD_REGISTRY_URL: ${{ vars.PKGD_REGISTRY_URL || 'https://pkgd.cc' }}
           PKGD_TOKEN: ${{ secrets.PKGD_TOKEN }}
           PKGD_CHANNEL: ${{ github.event.inputs.channel || 'stable' }}
         run: |
