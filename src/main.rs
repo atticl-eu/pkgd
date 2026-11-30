@@ -20,14 +20,190 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    Install { package_path: PathBuf },
-    Remove { package_name: String },
+    Install {
+        package_path: PathBuf,
+        #[arg(long, default_value = "stable")]
+        channel: String,
+    },
+    Remove {
+        package_name: String,
+    },
     List,
-    Update { package_name: Option<String> },
-    Publish { source_dir: PathBuf },
-    Login { token: Option<String> },
+    Update {
+        package_name: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    Publish {
+        source_dir: PathBuf,
+        #[arg(long, default_value = "stable")]
+        channel: String,
+    },
+    Login {
+        #[arg(long)]
+        token: Option<String>,
+    },
+    Logout,
+    Whoami,
     Keygen,
     Autoremove,
+    Channel {
+        #[command(subcommand)]
+        command: ChannelCommands,
+    },
+    /// Manage organizations, members, and CI tokens
+    Org {
+        #[command(subcommand)]
+        command: OrgCommands,
+    },
+    /// Search packages in the registry
+    Search {
+        query: String,
+    },
+    /// Show detailed information about a package
+    Info {
+        pkg: String,
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    /// Yank a published package version
+    Yank {
+        pkg: String,
+        version: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Unyank a previously yanked package version
+    Unyank {
+        pkg: String,
+        version: String,
+    },
+    /// Transfer a package to an organization
+    Transfer {
+        pkg: String,
+        target_org: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ChannelCommands {
+    /// List all visible channels for a package
+    List {
+        pkg: String,
+    },
+    /// Create a new release channel
+    Create {
+        pkg: String,
+        channel: String,
+        #[arg(long)]
+        visibility: String,
+        #[arg(long)]
+        enrollment: String,
+        #[arg(long)]
+        rollout: Option<i32>,
+    },
+    /// Update configuration of an existing release channel
+    Config {
+        pkg: String,
+        channel: String,
+        #[arg(long)]
+        visibility: Option<String>,
+        #[arg(long)]
+        enrollment: Option<String>,
+        #[arg(long)]
+        rollout: Option<i32>,
+    },
+    /// Request access to a gated beta channel
+    Request {
+        pkg: String,
+        channel: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List tester requests/memberships for a channel
+    Requests {
+        pkg: String,
+        channel: String,
+    },
+    /// Approve a user for channel access
+    Approve {
+        pkg: String,
+        channel: String,
+        username: String,
+    },
+    /// Deny a user's channel request
+    Deny {
+        pkg: String,
+        channel: String,
+        username: String,
+    },
+    /// Revoke a user's channel access
+    Revoke {
+        pkg: String,
+        channel: String,
+        username: String,
+    },
+    /// Promote target version from one channel to another
+    Promote {
+        pkg: String,
+        from_channel: String,
+        to_channel: String,
+        #[arg(long)]
+        rollout: Option<i32>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum OrgCommands {
+    /// List organizations you belong to
+    List,
+    /// View organization details, members, and packages
+    View {
+        name: String,
+    },
+    /// Create a new organization
+    Create {
+        name: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        bio: Option<String>,
+    },
+    /// List members of an organization
+    Members {
+        name: String,
+    },
+    /// Add or update a member in an organization
+    AddMember {
+        name: String,
+        username: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// Remove a member from an organization
+    RemoveMember {
+        name: String,
+        username: String,
+    },
+    /// Create an organization CI/CD token
+    CreateToken {
+        name: String,
+        #[arg(long, default_value = "CI Token")]
+        name_label: String,
+        #[arg(long, value_delimiter = ',', default_value = "publish")]
+        scopes: Vec<String>,
+        #[arg(long)]
+        expires_in_days: Option<i64>,
+    },
+    /// List organization CI/CD tokens
+    Tokens {
+        name: String,
+    },
+    /// Revoke an organization CI/CD token
+    RevokeToken {
+        name: String,
+        token_id: String,
+    },
 }
 
 #[cfg(unix)]
@@ -53,7 +229,7 @@ fn main() -> Result<()> {
     let target_root = cli.root.unwrap_or_else(get_default_root);
 
     match &cli.command {
-        Commands::Install { package_path } => {
+        Commands::Install { package_path, channel } => {
             if !is_root() && target_root == Path::new("/") {
                 bail!("You must run 'install' with sudo privileges to modify the system root.");
             }
@@ -65,17 +241,17 @@ fn main() -> Result<()> {
             
             if pkg_name.ends_with(".tar.gz") && package_path.exists() {
                 println!("Installing from local file: {:?}", package_path);
-                package::install_package(&package_path, &target_root, false)?;
+                package::install_package(&package_path, &target_root, false, Some(channel.clone()))?;
             } else {
-                println!("Searching remote registry for: {}", pkg_name);
-                package::download_and_install_package(&pkg_name, &target_root)?;
+                println!("Searching remote registry for: {} (channel: {})", pkg_name, channel);
+                package::download_and_install_package(&pkg_name, &target_root, Some(channel))?;
             }
         }
         Commands::List => {
             println!("Listing installed packages in: {:?}", target_root);
             package::list_packages(&target_root)?;
         }
-        Commands::Update { package_name} => {
+        Commands::Update { package_name, channel } => {
             if !is_root() && target_root == Path::new("/") {
                 bail!("You must run 'update' with sudo privileges to modify the system root");
             }
@@ -89,7 +265,7 @@ fn main() -> Result<()> {
                 println!("Checking for updates for all installed packages in {:?}", target_root);
             }
 
-            package::update_packages(package_name.as_deref(), &target_root)?;
+            package::update_packages(package_name.as_deref(), &target_root, channel.as_deref())?;
         }
         Commands::Remove { package_name } => {
             if !is_root() && target_root == Path::new("/") {
@@ -102,17 +278,29 @@ fn main() -> Result<()> {
             println!("Removing package: {} from {:?}", package_name, target_root);
             package::remove_package(package_name, &target_root)?;
         }
-        Commands::Publish { source_dir } => {
+        Commands::Publish { source_dir, channel } => {
             if is_root() {
                 bail!("Do not run 'publish' with sudo. It should be run as your normal user.");
             }
-            package::publish_package(source_dir)?;
+            package::publish_package(source_dir, channel)?;
         }
         Commands::Login { token } => {
             if is_root() {
                 bail!("Do not run 'login' with sudo. It will save credentials to the wrong user profile.");
             }
             package::login(token.clone())?;
+        }
+        Commands::Logout => {
+            if is_root() {
+                bail!("Do not run 'logout' with sudo.");
+            }
+            package::logout()?;
+        }
+        Commands::Whoami => {
+            if is_root() {
+                bail!("Do not run 'whoami' with sudo.");
+            }
+            package::whoami()?;
         }
         Commands::Keygen => {
             if is_root() { bail!("Do not run 'keygen' with sudo."); }
@@ -124,6 +312,79 @@ fn main() -> Result<()> {
             }
             let _lock = package::acquire_lock(&target_root).context("Failed to acquire database lock.")?;
             package::autoremove_packages(&target_root)?;
+        }
+        Commands::Channel { command } => match command {
+            ChannelCommands::List { pkg } => {
+                package::channel_list(pkg)?;
+            }
+            ChannelCommands::Create { pkg, channel, visibility, enrollment, rollout } => {
+                package::channel_create(pkg, channel, visibility, enrollment, *rollout)?;
+            }
+            ChannelCommands::Config { pkg, channel, visibility, enrollment, rollout } => {
+                package::channel_config(pkg, channel, visibility.as_deref(), enrollment.as_deref(), *rollout)?;
+            }
+            ChannelCommands::Request { pkg, channel, note } => {
+                package::channel_request(pkg, channel, note.as_deref())?;
+            }
+            ChannelCommands::Requests { pkg, channel } => {
+                package::channel_requests(pkg, channel)?;
+            }
+            ChannelCommands::Approve { pkg, channel, username } => {
+                package::channel_review(pkg, channel, username, "approve")?;
+            }
+            ChannelCommands::Deny { pkg, channel, username } => {
+                package::channel_review(pkg, channel, username, "deny")?;
+            }
+            ChannelCommands::Revoke { pkg, channel, username } => {
+                package::channel_review(pkg, channel, username, "revoke")?;
+            }
+            ChannelCommands::Promote { pkg, from_channel, to_channel, rollout } => {
+                package::channel_promote(pkg, from_channel, to_channel, *rollout)?;
+            }
+        },
+        Commands::Org { command } => match command {
+            OrgCommands::List => {
+                package::org_list()?;
+            }
+            OrgCommands::View { name } => {
+                package::org_view(name)?;
+            }
+            OrgCommands::Create { name, display_name, bio } => {
+                package::org_create(name, display_name.as_deref(), bio.as_deref())?;
+            }
+            OrgCommands::Members { name } => {
+                package::org_members(name)?;
+            }
+            OrgCommands::AddMember { name, username, role } => {
+                package::org_add_member(name, username, role)?;
+            }
+            OrgCommands::RemoveMember { name, username } => {
+                package::org_remove_member(name, username)?;
+            }
+            OrgCommands::CreateToken { name, name_label, scopes, expires_in_days } => {
+                package::org_create_token(name, name_label, scopes, *expires_in_days)?;
+            }
+            OrgCommands::Tokens { name } => {
+                package::org_tokens(name)?;
+            }
+            OrgCommands::RevokeToken { name, token_id } => {
+                package::org_revoke_token(name, token_id)?;
+            }
+        },
+        Commands::Search { query } => {
+            package::search_packages(query)?;
+        }
+        Commands::Info { pkg, channel } => {
+            package::info_package(pkg, channel.as_deref())?;
+        }
+        Commands::Yank { pkg, version, reason } => {
+            package::yank_package(pkg, version, reason.as_deref())?;
+        }
+        Commands::Unyank { pkg, version } => {
+            package::unyank_package(pkg, version)?;
+        }
+        Commands::Transfer { pkg, target_org } => {
+            package::transfer_package(pkg, target_org)?;
         }
     }
 
