@@ -1,17 +1,61 @@
 mod package;
 
 use anyhow::{Result, Context, bail};
+use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
 use std::path::{Path, PathBuf};
 
+fn pkgd_styles() -> Styles {
+    Styles::styled()
+        .header(AnsiColor::Magenta.on_default() | Effects::BOLD)
+        .usage(AnsiColor::Magenta.on_default() | Effects::BOLD)
+        .literal(AnsiColor::Cyan.on_default() | Effects::BOLD)
+        .placeholder(AnsiColor::Yellow.on_default())
+}
+
+const MAIN_COMMANDS_HELP: &str = "\x1b[1;35mPackage Management:\x1b[0m
+  \x1b[1;36minstall\x1b[0m      Install a package from the registry or a local .tar.gz archive
+  \x1b[1;36mupdate\x1b[0m       Update one or all installed packages
+  \x1b[1;36mremove\x1b[0m       Uninstall an installed package
+  \x1b[1;36mlist\x1b[0m         List all locally installed packages
+  \x1b[1;36mautoremove\x1b[0m   Remove unused orphaned dependencies
+
+\x1b[1;35mDiscovery:\x1b[0m
+  \x1b[1;36msearch\x1b[0m       Search packages in the registry
+  \x1b[1;36minfo\x1b[0m         Show detailed metadata, channels, and yanked versions
+
+\x1b[1;35mPublishing & Lifecycle:\x1b[0m
+  \x1b[1;36mpublish\x1b[0m      Package, sign, and upload a directory to the registry
+  \x1b[1;36myank\x1b[0m         Yank a published package version
+  \x1b[1;36munyank\x1b[0m       Restore a previously yanked package version
+  \x1b[1;36mdeprecate\x1b[0m    Mark a package as deprecated with an optional message
+  \x1b[1;36mundeprecate\x1b[0m  Remove a package's deprecation notice
+  \x1b[1;36mtransfer\x1b[0m     Transfer ownership of a package to an organization
+
+\x1b[1;35mChannels, Orgs & Webhooks:\x1b[0m
+  \x1b[1;36mchannel\x1b[0m      Manage release channels, rollouts, and beta access
+  \x1b[1;36morg\x1b[0m          Manage organizations, members, and CI/CD tokens
+  \x1b[1;36mwebhook\x1b[0m      Manage Discord/HTTP webhooks for a package or @org
+
+\x1b[1;35mAccount & Signing:\x1b[0m
+  \x1b[1;36mlogin\x1b[0m        Authenticate with the registry (interactive or --token)
+  \x1b[1;36mlogout\x1b[0m       Clear saved local credentials
+  \x1b[1;36mwhoami\x1b[0m       Show the currently authenticated user, role, and badges
+  \x1b[1;36mkeygen\x1b[0m       Generate an Ed25519 keypair for signing packages
+
+Run \x1b[1;36mpkgd <command> --help\x1b[0m for options and subcommands.";
+
 #[derive(Parser)]
 #[command(name = "pkgd")]
 #[command(version)]
-#[command(about = "A simple custom Linux package manager made in Rust", long_about = None)]
+#[command(about = "A fast, signed Linux package manager written in Rust", long_about = None)]
+#[command(styles = pkgd_styles())]
+#[command(help_template = "{about-with-newline}\n{usage-heading} {usage}\n{after-help}\n\n\x1b[1;35mOptions:\x1b[0m\n{options}") ]
+#[command(after_help = MAIN_COMMANDS_HELP)]
 struct Cli {
-    /// The root directory for installation (defaults to $HOME/.local)
-    #[arg(long)]
+    /// Target root directory for installation (defaults to $HOME/.local)
+    #[arg(long, global = true)]
     root: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -20,33 +64,44 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Install a package from the registry or a local .tar.gz archive
     Install {
         package_path: PathBuf,
         #[arg(long, default_value = "stable")]
         channel: String,
     },
+    /// Uninstall an installed package
     Remove {
         package_name: String,
     },
+    /// List all locally installed packages
     List,
+    /// Update one or all installed packages
     Update {
         package_name: Option<String>,
         #[arg(long)]
         channel: Option<String>,
     },
+    /// Package, sign, and upload a directory to the registry
     Publish {
         source_dir: PathBuf,
         #[arg(long, default_value = "stable")]
         channel: String,
     },
+    /// Authenticate with the registry (interactive or --token)
     Login {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Clear saved local credentials
     Logout,
+    /// Show the currently authenticated user, role, and badges
     Whoami,
+    /// Generate an Ed25519 keypair for signing packages
     Keygen,
+    /// Remove unused orphaned dependencies
     Autoremove,
+    /// Manage release channels, rollouts, and beta access
     Channel {
         #[command(subcommand)]
         command: ChannelCommands,
