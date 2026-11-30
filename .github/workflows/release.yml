@@ -3,20 +3,29 @@ name: Release Pipeline
 on:
   release:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Target pkgd release channel"
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
 
 jobs:
   build-and-release:
-    name: Build Linux & Termux Binaries
+    name: Build Linux Binaries (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # Using 'include' lets us tie the target directly to its naming suffix
         include:
           - target: x86_64-unknown-linux-gnu
             suffix: -amd64-glibc
           - target: x86_64-unknown-linux-musl
             suffix: -amd64-musl
-    
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,23 +35,92 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Install musl-tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - name: Run unit tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo test
+
       - name: Build binary
         run: cargo build --release --target ${{ matrix.target }}
-        
-      - name: Rename and compress binary
+
+      - name: Package binary for GitHub Release
         run: |
-          mkdir -p dist
-          # The matrix.suffix cleanly replaces the messy bash if/else block
-          mv target/${{ matrix.target }}/release/pkgd pkgd-linux${{ matrix.suffix }}
+          cp target/${{ matrix.target }}/release/pkgd pkgd-linux${{ matrix.suffix }}
           tar -czvf pkgd-linux${{ matrix.suffix }}.tar.gz pkgd-linux${{ matrix.suffix }}
 
       - name: Upload to GitHub Release
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: pkgd-linux*.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload artifact for pkgd publish
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkgd-gnu-binary
+          path: target/x86_64-unknown-linux-gnu/release/pkgd
+
+  publish-to-pkgd:
+    name: Publish @pkgd/pkgd to Registry
+    needs: build-and-release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built pkgd binary
+        uses: actions/download-artifact@v4
+        with:
+          name: pkgd-gnu-binary
+          path: ./dist/bin
+
+      - name: Make binary executable
+        run: chmod +x ./dist/bin/pkgd
+
+      - name: Generate manifest.json
+        run: |
+          CARGO_VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "${{ github.event_name }}" = "release" ] && [ -n "$TAG_VER" ]; then
+            VERSION="$TAG_VER"
+          else
+            VERSION="$CARGO_VER"
+          fi
+
+          if [ -f README.md ]; then
+            cp README.md ./dist/README.md
+          fi
+
+          cat > ./dist/manifest.json <<EOF
+          {
+            "name": "@pkgd/pkgd",
+            "version": "${VERSION}",
+            "description": "A simple custom Linux package manager made in Rust",
+            "author": "atticl",
+            "dependencies": []
+          }
+          EOF
+          cat ./dist/manifest.json
+
+      - name: Publish @pkgd/pkgd to pkgd Registry
+        env:
+          PKGD_REGISTRY_URL: ${{ vars.PKGD_REGISTRY_URL || 'https://pkgd.atticl.com' }}
+          PKGD_TOKEN: ${{ secrets.PKGD_TOKEN }}
+          PKGD_CHANNEL: ${{ github.event.inputs.channel || 'stable' }}
+        run: |
+          if [ -z "$PKGD_TOKEN" ]; then
+            echo "PKGD_TOKEN secret not set; skipping pkgd registry publish."
+            exit 0
+          fi
+          ./dist/bin/pkgd login --token "$PKGD_TOKEN"
+          ./dist/bin/pkgd publish ./dist --channel "$PKGD_CHANNEL"

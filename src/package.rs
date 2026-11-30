@@ -43,7 +43,13 @@ pub struct PackageManifest {
     pub dependencies: Option<Vec<String>>,
     #[serde(default)]
     pub signature: Option<String>,
+    #[serde(default)]
+    pub is_deprecated: bool,
+    #[serde(default)]
+    pub deprecation_message: Option<String>,
 }
+
+static LOCAL_INSTALL_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LocalPackageRecord {
@@ -333,6 +339,15 @@ fn resolve_and_install(
         manifest.name, manifest.version
     );
 
+    if manifest.is_deprecated {
+        let msg = manifest
+            .deprecation_message
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("No replacement specified.");
+        eprintln!("WARNING: '{}' is deprecated: {}", manifest.name, msg);
+    }
+
     let host_target = get_host_target();
 
     let (expected_checksum, expected_signature, tarball_suffix) =
@@ -556,15 +571,55 @@ fn resolve_and_install(
     // Mark current package resolved to prevent circular dependency cycles
     resolved.insert(package_name.to_string());
 
-    // Recursively resolve and install dependencies before finalizing
+    // Recursively resolve and install dependencies before finalizing (multi-threaded when >1)
     if let Some(ref deps) = manifest.dependencies {
-        if !deps.is_empty() {
+        let pending_deps: Vec<&String> = deps
+            .iter()
+            .filter(|d| !resolved.contains(parse_identifier(d).0))
+            .collect();
+
+        if pending_deps.len() > 1 {
             println!(
-                "Resolving {} dependencies for {}...",
-                deps.len(),
+                "Resolving {} dependencies in parallel for {}...",
+                pending_deps.len(),
                 manifest.name
             );
-            for dep in deps {
+            let base_resolved = resolved.clone();
+            let parent_name = manifest.name.as_str();
+            let results: Vec<Result<()>> = std::thread::scope(|s| {
+                let handles: Vec<_> = pending_deps
+                    .iter()
+                    .map(|dep| {
+                        let mut thread_resolved = base_resolved.clone();
+                        s.spawn(move || {
+                            println!(
+                                "Installing dependency '{}' required by '{}'...",
+                                dep, parent_name
+                            );
+                            resolve_and_install(dep, target_root, Some("stable"), true, &mut thread_resolved)
+                        })
+                    })
+                    .collect();
+
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Dependency worker thread panicked"))))
+                    .collect()
+            });
+
+            for r in results {
+                r?;
+            }
+            for dep in pending_deps {
+                resolved.insert(parse_identifier(dep).0.to_string());
+            }
+        } else if !pending_deps.is_empty() {
+            println!(
+                "Resolving {} dependency for {}...",
+                pending_deps.len(),
+                manifest.name
+            );
+            for dep in pending_deps {
                 println!(
                     "Installing dependency '{}' required by '{}'...",
                     dep, manifest.name
@@ -574,19 +629,24 @@ fn resolve_and_install(
         }
     }
 
-    // Now that archive is downloaded, verified, and dependencies installed:
-    // If an older version is already present, safely remove it now.
-    if db_file_path.exists() {
-        println!("Removing previous version of '{}'...", package_name);
-        let _ = remove_package(package_name, target_root);
+    // Serialize local filesystem extraction/replacement across parallel dependency threads
+    {
+        let _guard = LOCAL_INSTALL_MUTEX
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Local install mutex poisoned"))?;
+
+        if db_file_path.exists() {
+            println!("Removing previous version of '{}'...", package_name);
+            let _ = remove_package(package_name, target_root);
+        }
+
+        println!(
+            "Download and verification complete for {}. Handing off to local installation pipeline...",
+            package_name
+        );
+
+        install_package(&tmp_archive_path, target_root, is_dependency, channel.map(|s| s.to_string()))?;
     }
-
-    println!(
-        "Download and verification complete for {}. Handing off to local installation pipeline...",
-        package_name
-    );
-
-    install_package(&tmp_archive_path, target_root, is_dependency, channel.map(|s| s.to_string()))?;
 
     let _ = fs::remove_file(tmp_archive_path);
 
@@ -613,6 +673,30 @@ fn sanitize_archive_entry_path(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(safe_path))
 }
 
+pub fn collect_owned_files(db_dir: &Path) -> HashMap<String, String> {
+    let mut owned = HashMap::new();
+    let mut stack = vec![db_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(file) = File::open(&path) {
+                        if let Ok(record) = serde_json::from_reader::<_, LocalPackageRecord>(file) {
+                            for f in record.files {
+                                owned.insert(f, record.manifest.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    owned
+}
+
 pub fn install_package(
     archive_path: &Path,
     target_root: &Path,
@@ -624,7 +708,7 @@ pub fn install_package(
     let mut archive = Archive::new(tar_gz);
 
     let mut manifest: Option<PackageManifest> = None;
-    let mut collisions = Vec::new();
+    let mut candidate_files: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -649,7 +733,7 @@ pub fn install_package(
             }
 
             if dest_path.exists() {
-                collisions.push(dest_path.to_string_lossy().to_string());
+                candidate_files.push((safe_path.to_string_lossy().to_string(), dest_path));
             }
         }
     }
@@ -658,6 +742,16 @@ pub fn install_package(
         Some(m) => m,
         None => bail!("Failed to find manifest.json in package archive"),
     };
+
+    let owned_files = collect_owned_files(&get_db_dir(target_root));
+    let mut collisions = Vec::new();
+    for (rel_path, dest_path) in candidate_files {
+        if let Some(owner) = owned_files.get(&rel_path) {
+            if owner != &manifest.name {
+                collisions.push(format!("{} (owned by '{}')", dest_path.display(), owner));
+            }
+        }
+    }
 
     if !collisions.is_empty() {
         bail!(
@@ -700,6 +794,11 @@ pub fn install_package(
                 } else {
                     if let Some(parent) = dest_path.parent() {
                         let _ = std::fs::create_dir_all(parent)?;
+                    }
+
+                    // Unlink existing file first so replacing a running binary (e.g. pkgd) avoids ETXTBSY
+                    if dest_path.exists() {
+                        let _ = fs::remove_file(&dest_path);
                     }
 
                     entry.unpack(&dest_path)?;
@@ -2131,6 +2230,14 @@ pub fn info_package(pkg: &str, channel: Option<&str>) -> Result<()> {
     println!("Version:      {}", manifest.version);
     println!("Author:       {}", manifest.author);
     println!("Description:  {}", manifest.description);
+    if manifest.is_deprecated {
+        let msg = manifest
+            .deprecation_message
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("No reason specified");
+        println!("Deprecated:   YES ({})", msg);
+    }
     if let Some(deps) = &manifest.dependencies {
         if !deps.is_empty() {
             println!("Dependencies: {}", deps.join(", "));
@@ -2274,5 +2381,177 @@ pub fn transfer_package(pkg: &str, target_org: &str) -> Result<()> {
     }
 
     println!("Successfully transferred '{}' to organization '@{}'.", pkg, clean_org);
+    Ok(())
+}
+
+// -------------------------------------------------------------
+// Deprecation & Webhooks
+// -------------------------------------------------------------
+
+#[derive(Serialize)]
+struct DeprecatePayload<'a> {
+    pub message: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CreateWebhookPayload<'a> {
+    pub url: &'a str,
+    pub events: &'a [String],
+    pub secret: Option<&'a str>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Debug)]
+struct WebhookItem {
+    pub id: i64,
+    pub url: String,
+    pub events: Vec<String>,
+    pub created_at: String,
+}
+
+pub fn deprecate_package(pkg: &str, message: Option<&str>) -> Result<()> {
+    let token = get_api_token()?;
+    let registry_url = get_registry_url();
+    let url = format!("{}/api/v1/packages/{}/deprecate", registry_url, pkg);
+
+    let client = reqwest::blocking::Client::new();
+    let res = client
+        .post(&url)
+        .bearer_auth(token)
+        .json(&DeprecatePayload { message })
+        .send()
+        .context("Failed to connect to registry")?;
+
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        bail!("Unauthorized. Please log in first.");
+    }
+    if res.status() == reqwest::StatusCode::FORBIDDEN {
+        bail!("Forbidden: You do not own '{}' or lack 'publish' scope.", pkg);
+    }
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!("Package '{}' not found.", pkg);
+    }
+    if !res.status().is_success() {
+        bail!("Failed to deprecate package: HTTP {}", res.status());
+    }
+
+    println!("Package '{}' marked as deprecated.", pkg);
+    Ok(())
+}
+
+pub fn undeprecate_package(pkg: &str) -> Result<()> {
+    let token = get_api_token()?;
+    let registry_url = get_registry_url();
+    let url = format!("{}/api/v1/packages/{}/deprecate", registry_url, pkg);
+
+    let client = reqwest::blocking::Client::new();
+    let res = client
+        .delete(&url)
+        .bearer_auth(token)
+        .send()
+        .context("Failed to connect to registry")?;
+
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        bail!("Unauthorized. Please log in first.");
+    }
+    if res.status() == reqwest::StatusCode::FORBIDDEN {
+        bail!("Forbidden: You do not own '{}' or lack 'publish' scope.", pkg);
+    }
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!("Package '{}' not found.", pkg);
+    }
+    if !res.status().is_success() {
+        bail!("Failed to undeprecate package: HTTP {}", res.status());
+    }
+
+    println!("Deprecation notice removed from '{}'.", pkg);
+    Ok(())
+}
+
+fn webhook_base_url(registry_url: &str, target: &str) -> String {
+    if target.starts_with('@') && !target.contains('/') {
+        let org = target.trim_start_matches('@');
+        format!("{}/api/v1/orgs/{}/webhooks", registry_url, org)
+    } else {
+        format!("{}/api/v1/packages/{}/webhooks", registry_url, target)
+    }
+}
+
+pub fn webhook_list(target: &str) -> Result<()> {
+    let token = get_api_token()?;
+    let registry_url = get_registry_url();
+    let url = webhook_base_url(&registry_url, target);
+
+    let client = reqwest::blocking::Client::new();
+    let res = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .context("Failed to connect to registry")?;
+
+    if !res.status().is_success() {
+        bail!("Failed to list webhooks: HTTP {}", res.status());
+    }
+
+    let hooks: Vec<WebhookItem> = res.json().context("Failed to parse webhooks")?;
+    if hooks.is_empty() {
+        println!("No webhooks configured for '{}'.", target);
+        return Ok(());
+    }
+
+    println!("{:<6} {:<45} {}", "ID", "URL", "EVENTS");
+    println!("{}", "-".repeat(75));
+    for h in hooks {
+        println!("{:<6} {:<45} {}", h.id, h.url, h.events.join(", "));
+    }
+    Ok(())
+}
+
+pub fn webhook_add(target: &str, webhook_url: &str, events: &[String], secret: Option<&str>) -> Result<()> {
+    let token = get_api_token()?;
+    let registry_url = get_registry_url();
+    let url = webhook_base_url(&registry_url, target);
+
+    let client = reqwest::blocking::Client::new();
+    let res = client
+        .post(&url)
+        .bearer_auth(token)
+        .json(&CreateWebhookPayload {
+            url: webhook_url,
+            events,
+            secret,
+        })
+        .send()
+        .context("Failed to connect to registry")?;
+
+    if !res.status().is_success() {
+        bail!("Failed to add webhook: HTTP {}", res.status());
+    }
+
+    let created: WebhookItem = res.json().context("Failed to parse webhook response")?;
+    println!("Webhook #{} created for '{}' (events: {}).", created.id, target, created.events.join(", "));
+    Ok(())
+}
+
+pub fn webhook_remove(target: &str, id: i64) -> Result<()> {
+    let token = get_api_token()?;
+    let registry_url = get_registry_url();
+    let url = format!("{}/{}", webhook_base_url(&registry_url, target), id);
+
+    let client = reqwest::blocking::Client::new();
+    let res = client
+        .delete(&url)
+        .bearer_auth(token)
+        .send()
+        .context("Failed to connect to registry")?;
+
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!("Webhook #{} not found for '{}'.", id, target);
+    }
+    if !res.status().is_success() {
+        bail!("Failed to remove webhook: HTTP {}", res.status());
+    }
+
+    println!("Webhook #{} removed from '{}'.", id, target);
     Ok(())
 }

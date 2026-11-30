@@ -83,6 +83,21 @@ enum Commands {
         pkg: String,
         target_org: String,
     },
+    /// Mark a package as deprecated
+    Deprecate {
+        pkg: String,
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Remove deprecation notice from a package
+    Undeprecate {
+        pkg: String,
+    },
+    /// Manage webhooks for a package or organization (@org)
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -203,6 +218,28 @@ pub enum OrgCommands {
     RevokeToken {
         name: String,
         token_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WebhookCommands {
+    /// List configured webhooks for a package or @org
+    List {
+        target: String,
+    },
+    /// Add a webhook URL (supports Discord and HTTP JSON)
+    Add {
+        target: String,
+        url: String,
+        #[arg(long, value_delimiter = ',', default_value = "publish,yank,transfer,deprecate")]
+        events: Vec<String>,
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    /// Remove a webhook by ID
+    Remove {
+        target: String,
+        id: i64,
     },
 }
 
@@ -386,6 +423,23 @@ fn main() -> Result<()> {
         Commands::Transfer { pkg, target_org } => {
             package::transfer_package(pkg, target_org)?;
         }
+        Commands::Deprecate { pkg, message } => {
+            package::deprecate_package(pkg, message.as_deref())?;
+        }
+        Commands::Undeprecate { pkg } => {
+            package::undeprecate_package(pkg)?;
+        }
+        Commands::Webhook { command } => match command {
+            WebhookCommands::List { target } => {
+                package::webhook_list(target)?;
+            }
+            WebhookCommands::Add { target, url, events, secret } => {
+                package::webhook_add(target, url, events, secret.as_deref())?;
+            }
+            WebhookCommands::Remove { target, id } => {
+                package::webhook_remove(target, *id)?;
+            }
+        },
     }
 
     Ok(())
