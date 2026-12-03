@@ -47,6 +47,10 @@ pub struct PackageManifest {
     pub is_deprecated: bool,
     #[serde(default)]
     pub deprecation_message: Option<String>,
+    #[serde(default)]
+    pub post_install: Option<String>,
+    #[serde(default)]
+    pub post_remove: Option<String>,
 }
 
 static LOCAL_INSTALL_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -149,12 +153,38 @@ struct AuthorKeysResponse {
     pub keys: Vec<KeyInfo>,
 }
 
-pub fn get_db_dir(target_root: &Path) -> PathBuf {
-    if target_root == Path::new("/") {
-        PathBuf::from("/var/lib/pkgd/installed")
-    } else {
-        target_root.join("share/pkgd/installed")
+#[derive(Debug, Clone)]
+pub struct TargetRoot {
+    pub path: PathBuf,
+    pub is_sysroot: bool,
+}
+
+impl TargetRoot {
+    pub fn sysroot(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            is_sysroot: true,
+        }
     }
+
+    pub fn user_prefix(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            is_sysroot: false,
+        }
+    }
+
+    pub fn db_dir(&self) -> PathBuf {
+        if self.is_sysroot || self.path == Path::new("/") {
+            self.path.join("var/lib/pkgd/installed")
+        } else {
+            self.path.join("share/pkgd/installed")
+        }
+    }
+}
+
+pub fn get_db_dir(target_root: &TargetRoot) -> PathBuf {
+    target_root.db_dir()
 }
 
 pub fn get_host_target() -> String {
@@ -185,7 +215,7 @@ fn parse_identifier(id: &str) -> (&str, Option<&str>) {
     (id, None)
 }
 
-pub fn acquire_lock(target_root: &Path) -> Result<File> {
+pub fn acquire_lock(target_root: &TargetRoot) -> Result<File> {
     let db_dir = get_db_dir(target_root);
     let _ = std::fs::create_dir_all(&db_dir);
 
@@ -209,7 +239,7 @@ pub fn acquire_lock(target_root: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn get_all_installed_records(target_root: &Path) -> Result<Vec<LocalPackageRecord>> {
+fn get_all_installed_records(target_root: &TargetRoot) -> Result<Vec<LocalPackageRecord>> {
     let mut records = Vec::new();
     let db_dir = get_db_dir(target_root);
     if !db_dir.exists() {
@@ -242,7 +272,7 @@ fn get_all_installed_records(target_root: &Path) -> Result<Vec<LocalPackageRecor
 
 pub fn download_and_install_package(
     package_name: &str,
-    target_root: &Path,
+    target_root: &TargetRoot,
     channel: Option<&str>,
 ) -> Result<()> {
     let mut resolved = HashSet::new();
@@ -251,7 +281,7 @@ pub fn download_and_install_package(
 
 fn resolve_and_install(
     package_identifier: &str,
-    target_root: &Path,
+    target_root: &TargetRoot,
     channel: Option<&str>,
     is_dependency: bool,
     resolved: &mut HashSet<String>,
@@ -697,9 +727,88 @@ pub fn collect_owned_files(db_dir: &Path) -> HashMap<String, String> {
     owned
 }
 
+/// Map a sanitized archive-relative path to its destination path relative to `target_root`.
+///
+/// - `rootfs/<rest>` -> `<rest>` (FHS layout mirroring `/` inside `target_root`)
+/// - `bin/<rest>` -> `usr/bin/<rest>` in sysroot mode (`--root <PATH>`), or `bin/<rest>` in user-prefix mode
+/// - Any other path -> unchanged
+pub fn map_archive_path(safe_path: &Path, is_sysroot: bool) -> Option<PathBuf> {
+    if let Ok(rel) = safe_path.strip_prefix("rootfs") {
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        return Some(rel.to_path_buf());
+    }
+
+    if is_sysroot {
+        if let Ok(rel) = safe_path.strip_prefix("bin") {
+            return if rel.as_os_str().is_empty() {
+                Some(PathBuf::from("usr/bin"))
+            } else {
+                Some(PathBuf::from("usr/bin").join(rel))
+            };
+        }
+    }
+
+    Some(safe_path.to_path_buf())
+}
+
+fn run_lifecycle_hook(hook_name: &str, command: &str, target_root: &TargetRoot) -> Result<()> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    println!("Running {} hook: {}", hook_name, trimmed);
+
+    #[cfg(unix)]
+    let status = {
+        let is_root_user = unsafe { libc::geteuid() == 0 };
+        if target_root.path == Path::new("/") {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(trimmed)
+                .env("PKGD_ROOT", "/")
+                .current_dir("/")
+                .status()
+        } else if target_root.is_sysroot && is_root_user && target_root.path.join("bin/sh").exists()
+        {
+            std::process::Command::new("chroot")
+                .arg(&target_root.path)
+                .arg("/bin/sh")
+                .arg("-c")
+                .arg(trimmed)
+                .env("PKGD_ROOT", "/")
+                .status()
+        } else {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(trimmed)
+                .env("PKGD_ROOT", &target_root.path)
+                .current_dir(&target_root.path)
+                .status()
+        }
+    };
+
+    #[cfg(not(unix))]
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(trimmed)
+        .env("PKGD_ROOT", &target_root.path)
+        .current_dir(&target_root.path)
+        .status();
+
+    let status = status.with_context(|| format!("Failed to execute {} hook '{}'", hook_name, trimmed))?;
+    if !status.success() {
+        bail!("{} hook failed with exit status: {}", hook_name, status);
+    }
+
+    Ok(())
+}
+
 pub fn install_package(
     archive_path: &Path,
-    target_root: &Path,
+    target_root: &TargetRoot,
     installed_as_dependency: bool,
     channel: Option<String>,
 ) -> Result<()> {
@@ -723,17 +832,24 @@ pub fn install_package(
             continue;
         }
 
+        let mapped_path = match map_archive_path(&safe_path, target_root.is_sysroot) {
+            Some(p) => p,
+            None => continue,
+        };
+
         if !entry.header().entry_type().is_dir() {
-            let dest_path = target_root.join(&safe_path);
-            if !dest_path.starts_with(target_root) {
+            let dest_path = target_root.path.join(&mapped_path);
+            if !dest_path.starts_with(&target_root.path) {
                 bail!(
                     "SECURITY ALERT: Path traversal attempt detected: {:?}",
                     dest_path
                 );
             }
 
-            if dest_path.exists() {
-                candidate_files.push((safe_path.to_string_lossy().to_string(), dest_path));
+            if dest_path.symlink_metadata().is_ok() {
+                if let Some(rel_str) = mapped_path.to_str() {
+                    candidate_files.push((rel_str.to_string(), dest_path));
+                }
             }
         }
     }
@@ -781,8 +897,12 @@ pub fn install_package(
             };
 
             if safe_path.to_str() != Some("manifest.json") {
-                let dest_path = target_root.join(&safe_path);
-                if !dest_path.starts_with(target_root) {
+                let mapped_path = match map_archive_path(&safe_path, target_root.is_sysroot) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                let dest_path = target_root.path.join(&mapped_path);
+                if !dest_path.starts_with(&target_root.path) {
                     bail!(
                         "SECURITY ALERT: Path traversal attempt detected: {:?}",
                         dest_path
@@ -796,15 +916,15 @@ pub fn install_package(
                         let _ = std::fs::create_dir_all(parent)?;
                     }
 
-                    // Unlink existing file first so replacing a running binary (e.g. pkgd) avoids ETXTBSY
-                    if dest_path.exists() {
+                    // Unlink existing file/symlink first so replacing a running binary (e.g. pkgd) avoids ETXTBSY
+                    if dest_path.symlink_metadata().is_ok() {
                         let _ = fs::remove_file(&dest_path);
                     }
 
                     entry.unpack(&dest_path)?;
                     println!("Extracted: {:?}", dest_path);
 
-                    if let Some(path_str) = safe_path.to_str() {
+                    if let Some(path_str) = mapped_path.to_str() {
                         installed_files.push(path_str.to_string());
                     }
                 }
@@ -817,15 +937,17 @@ pub fn install_package(
         println!("Error during extraction: {}. Initiating rollback...", e);
 
         for file_path_str in installed_files.iter().rev() {
-            let full_path = target_root.join(file_path_str);
+            let full_path = target_root.path.join(file_path_str);
 
-            if full_path.exists() && full_path.is_file() {
-                let _ = fs::remove_file(&full_path);
-                println!("Rolled back file: {:?}", full_path);
+            if let Ok(meta) = full_path.symlink_metadata() {
+                if meta.is_file() || meta.file_type().is_symlink() {
+                    let _ = fs::remove_file(&full_path);
+                    println!("Rolled back file: {:?}", full_path);
+                }
             }
 
             if let Some(mut parent) = full_path.parent() {
-                while parent != target_root {
+                while parent != target_root.path {
                     if parent.exists()
                         && fs::read_dir(parent)
                             .map(|mut d| d.next().is_none())
@@ -869,10 +991,15 @@ pub fn install_package(
         "Successfully registered {} in local database.",
         record.manifest.name
     );
+
+    if let Some(ref hook) = manifest.post_install {
+        run_lifecycle_hook("post_install", hook, target_root)?;
+    }
+
     Ok(())
 }
 
-pub fn list_packages(target_root: &Path) -> Result<()> {
+pub fn list_packages(target_root: &TargetRoot) -> Result<()> {
     let db_dir = get_db_dir(target_root);
 
     if !db_dir.exists() {
@@ -901,7 +1028,7 @@ pub fn list_packages(target_root: &Path) -> Result<()> {
 
 pub fn update_packages(
     package_name: Option<&str>,
-    target_root: &Path,
+    target_root: &TargetRoot,
     override_channel: Option<&str>,
 ) -> Result<()> {
     let packages_to_update = if let Some(name) = package_name {
@@ -1006,7 +1133,7 @@ pub fn update_packages(
     Ok(())
 }
 
-pub fn remove_package(package_name: &str, target_root: &Path) -> Result<()> {
+pub fn remove_package(package_name: &str, target_root: &TargetRoot) -> Result<()> {
     let db_dir = get_db_dir(target_root);
     let db_file_path = db_dir.join(format!("{}.json", package_name));
 
@@ -1023,10 +1150,10 @@ pub fn remove_package(package_name: &str, target_root: &Path) -> Result<()> {
     );
 
     for file_path_str in &record.files {
-        let full_path = target_root.join(file_path_str);
+        let full_path = target_root.path.join(file_path_str);
 
-        if full_path.exists() {
-            if full_path.is_file() {
+        if let Ok(meta) = full_path.symlink_metadata() {
+            if meta.is_file() || meta.file_type().is_symlink() {
                 fs::remove_file(&full_path)?;
                 println!("Deleted file: {:?}", full_path);
             }
@@ -1035,7 +1162,7 @@ pub fn remove_package(package_name: &str, target_root: &Path) -> Result<()> {
         }
 
         if let Some(mut parent) = full_path.parent() {
-            while parent != target_root {
+            while parent != target_root.path {
                 if parent.exists() && fs::read_dir(parent)?.next().is_none() {
                     fs::remove_dir(parent)?;
                     println!("Deleted empty directory: {:?}", parent);
@@ -1053,6 +1180,10 @@ pub fn remove_package(package_name: &str, target_root: &Path) -> Result<()> {
 
     fs::remove_file(db_file_path)?;
     println!("Successfully removed {} from local database.", package_name);
+
+    if let Some(ref hook) = record.manifest.post_remove {
+        run_lifecycle_hook("post_remove", hook, target_root)?;
+    }
 
     Ok(())
 }
@@ -1663,7 +1794,7 @@ pub fn generate_keys() -> Result<()> {
     Ok(())
 }
 
-pub fn autoremove_packages(target_root: &Path) -> Result<()> {
+pub fn autoremove_packages(target_root: &TargetRoot) -> Result<()> {
     let db_dir = get_db_dir(target_root);
     if !db_dir.exists() {
         println!("No packages installed.");
@@ -2554,4 +2685,201 @@ pub fn webhook_remove(target: &str, id: i64) -> Result<()> {
 
     println!("Webhook #{} removed from '{}'.", id, target);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pkgd-test-{}-{}", label, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn build_test_archive(
+        archive_path: &Path,
+        manifest: &PackageManifest,
+        entries: &[(&str, &[u8])],
+    ) {
+        let tar_file = File::create(archive_path).unwrap();
+        let enc = GzEncoder::new(tar_file, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+
+        let manifest_bytes = serde_json::to_vec_pretty(manifest).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest_bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "manifest.json", manifest_bytes.as_slice())
+            .unwrap();
+
+        for (path, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, path, *content).unwrap();
+        }
+
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn test_target_root_db_dir() {
+        assert_eq!(
+            TargetRoot::sysroot("/mnt/os").db_dir(),
+            PathBuf::from("/mnt/os/var/lib/pkgd/installed")
+        );
+        assert_eq!(
+            TargetRoot::sysroot("/").db_dir(),
+            PathBuf::from("/var/lib/pkgd/installed")
+        );
+        assert_eq!(
+            TargetRoot::user_prefix("/home/user/.local").db_dir(),
+            PathBuf::from("/home/user/.local/share/pkgd/installed")
+        );
+    }
+
+    #[test]
+    fn test_map_archive_path() {
+        assert_eq!(
+            map_archive_path(Path::new("rootfs/usr/bin/foo"), true),
+            Some(PathBuf::from("usr/bin/foo"))
+        );
+        assert_eq!(
+            map_archive_path(Path::new("rootfs/etc/sv/dbus/run"), false),
+            Some(PathBuf::from("etc/sv/dbus/run"))
+        );
+        assert_eq!(map_archive_path(Path::new("rootfs"), true), None);
+        assert_eq!(
+            map_archive_path(Path::new("bin/pkgd"), true),
+            Some(PathBuf::from("usr/bin/pkgd"))
+        );
+        assert_eq!(
+            map_archive_path(Path::new("bin/pkgd"), false),
+            Some(PathBuf::from("bin/pkgd"))
+        );
+    }
+
+    #[test]
+    fn test_sysroot_fhs_install_collision_hooks_and_remove() {
+        let base = make_temp_dir("sysroot-e2e");
+        let root_dir = base.join("rootfs");
+        fs::create_dir_all(&root_dir).unwrap();
+        let target = TargetRoot::sysroot(&root_dir);
+
+        let archive_a = base.join("pkg-a.tar.gz");
+        let manifest_a = PackageManifest {
+            name: "pkg-a".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Test FHS + hooks".to_string(),
+            author: "tester".to_string(),
+            checksum: None,
+            targets: None,
+            dependencies: None,
+            signature: None,
+            is_deprecated: false,
+            deprecation_message: None,
+            post_install: Some("touch \"$PKGD_ROOT/post_install_ran\"".to_string()),
+            post_remove: Some("touch \"$PKGD_ROOT/post_remove_ran\"".to_string()),
+        };
+
+        build_test_archive(
+            &archive_a,
+            &manifest_a,
+            &[
+                ("bin/legacy-cli", b"#!/bin/sh\necho legacy\n"),
+                ("rootfs/usr/bin/fhs-cli", b"#!/bin/sh\necho fhs\n"),
+                ("rootfs/etc/sv/svc/run", b"#!/bin/sh\nexec svc\n"),
+            ],
+        );
+
+        install_package(&archive_a, &target, false, None).unwrap();
+
+        assert!(root_dir.join("var/lib/pkgd/installed/pkg-a.json").exists());
+        assert!(root_dir.join("usr/bin/legacy-cli").exists());
+        assert!(root_dir.join("usr/bin/fhs-cli").exists());
+        assert!(root_dir.join("etc/sv/svc/run").exists());
+        assert!(root_dir.join("post_install_ran").exists());
+        assert!(!root_dir.join("rootfs").exists());
+
+        // Collision check: pkg-b writing rootfs/usr/bin/legacy-cli must collide with pkg-a's bin/legacy-cli
+        let archive_b = base.join("pkg-b.tar.gz");
+        let manifest_b = PackageManifest {
+            name: "pkg-b".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Colliding pkg".to_string(),
+            author: "tester".to_string(),
+            checksum: None,
+            targets: None,
+            dependencies: None,
+            signature: None,
+            is_deprecated: false,
+            deprecation_message: None,
+            post_install: None,
+            post_remove: None,
+        };
+        build_test_archive(
+            &archive_b,
+            &manifest_b,
+            &[("rootfs/usr/bin/legacy-cli", b"conflict")],
+        );
+        let err = install_package(&archive_b, &target, false, None).unwrap_err();
+        assert!(
+            err.to_string().contains("FILE COLLISION DETECTED"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Remove pkg-a and verify files + post_remove hook
+        remove_package("pkg-a", &target).unwrap();
+        assert!(!root_dir.join("var/lib/pkgd/installed/pkg-a.json").exists());
+        assert!(!root_dir.join("usr/bin/legacy-cli").exists());
+        assert!(!root_dir.join("usr/bin/fhs-cli").exists());
+        assert!(!root_dir.join("etc/sv/svc/run").exists());
+        assert!(root_dir.join("post_remove_ran").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_failing_post_install_hook_returns_error() {
+        let base = make_temp_dir("failing-hook");
+        let root_dir = base.join("rootfs");
+        fs::create_dir_all(&root_dir).unwrap();
+        let target = TargetRoot::sysroot(&root_dir);
+
+        let archive = base.join("fail.tar.gz");
+        let manifest = PackageManifest {
+            name: "fail-pkg".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Failing hook".to_string(),
+            author: "tester".to_string(),
+            checksum: None,
+            targets: None,
+            dependencies: None,
+            signature: None,
+            is_deprecated: false,
+            deprecation_message: None,
+            post_install: Some("exit 42".to_string()),
+            post_remove: None,
+        };
+        build_test_archive(&archive, &manifest, &[("rootfs/etc/test.conf", b"a=1\n")]);
+
+        let err = install_package(&archive, &target, false, None).unwrap_err();
+        assert!(
+            err.to_string().contains("post_install hook failed"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
