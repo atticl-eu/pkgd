@@ -318,12 +318,7 @@ fn main() -> Result<()> {
 
             if pkg_name.ends_with(".tar.gz") && package_path.exists() {
                 println!("Installing from local file: {:?}", package_path);
-                package::install_package(
-                    &package_path,
-                    &target_root,
-                    false,
-                    Some(channel.clone()),
-                )?;
+                package::install_package(package_path, &target_root, false, Some(channel.clone()))?;
             } else {
                 println!(
                     "Searching remote registry for: {} (channel: {})",
@@ -568,4 +563,127 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_parse_install_update_publish_channels() {
+        let cli = Cli::try_parse_from([
+            "pkgd",
+            "--root",
+            "/tmp/test-root",
+            "install",
+            "@pkgd/pkgd",
+            "--channel",
+            "beta",
+        ])
+        .unwrap();
+        assert_eq!(cli.root, Some(PathBuf::from("/tmp/test-root")));
+        match cli.command {
+            Commands::Install {
+                package_path,
+                channel,
+            } => {
+                assert_eq!(package_path, PathBuf::from("@pkgd/pkgd"));
+                assert_eq!(channel, "beta");
+            }
+            _ => panic!("expected Install"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pkgd",
+            "channel",
+            "create",
+            "@pkgd/pkgd",
+            "beta",
+            "--visibility",
+            "private",
+            "--enrollment",
+            "invite-only",
+            "--rollout",
+            "25",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Channel {
+                command:
+                    ChannelCommands::Create {
+                        pkg,
+                        channel,
+                        visibility,
+                        enrollment,
+                        rollout,
+                    },
+            } => {
+                assert_eq!(pkg, "@pkgd/pkgd");
+                assert_eq!(channel, "beta");
+                assert_eq!(visibility, "private");
+                assert_eq!(enrollment, "invite-only");
+                assert_eq!(rollout, Some(25));
+            }
+            _ => panic!("expected Channel Create"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pkgd",
+            "org",
+            "create-token",
+            "@pkgd",
+            "--name-label",
+            "ci",
+            "--scopes",
+            "publish,channel:manage",
+            "--expires-in-days",
+            "30",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Org {
+                command:
+                    OrgCommands::CreateToken {
+                        name,
+                        name_label,
+                        scopes,
+                        expires_in_days,
+                    },
+            } => {
+                assert_eq!(name, "@pkgd");
+                assert_eq!(name_label, "ci");
+                assert_eq!(scopes, vec!["publish", "channel:manage"]);
+                assert_eq!(expires_in_days, Some(30));
+            }
+            _ => panic!("expected Org CreateToken"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pkgd",
+            "webhook",
+            "add",
+            "@pkgd/pkgd",
+            "https://example.com/hook",
+            "--events",
+            "publish,yank",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Webhook {
+                command:
+                    WebhookCommands::Add {
+                        target,
+                        url,
+                        events,
+                        secret,
+                    },
+            } => {
+                assert_eq!(target, "@pkgd/pkgd");
+                assert_eq!(url, "https://example.com/hook");
+                assert_eq!(events, vec!["publish", "yank"]);
+                assert_eq!(secret, None);
+            }
+            _ => panic!("expected Webhook Add"),
+        }
+    }
 }
