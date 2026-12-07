@@ -185,10 +185,16 @@ mod tests {
         verify_signature(payload, &sig_hex, "alice", &tmp, "http://127.0.0.1:0").unwrap();
 
         // Tampered payload should fail
-        assert!(
-            verify_with_pub_hex(b"tampered", &signing_key.sign(payload), &hex::encode(verifying_key.to_bytes()))
-                == false
-        );
+        assert!(!verify_with_pub_hex(
+            b"tampered",
+            &signing_key.sign(payload),
+            &hex::encode(verifying_key.to_bytes()),
+        ));
+
+        // Wrong author/missing key + unreachable registry must error
+        assert!(verify_signature(payload, &sig_hex, "bob", &tmp, "http://127.0.0.1:1").is_err());
+        // Invalid hex signature must error
+        assert!(verify_signature(payload, "not-hex", "alice", &tmp, "http://127.0.0.1:1").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

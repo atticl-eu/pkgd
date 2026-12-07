@@ -818,4 +818,153 @@ mod tests {
         assert!(sanitize_archive_entry_path(Path::new("../etc/passwd")).is_err());
         assert!(sanitize_archive_entry_path(Path::new("bin/../../evil")).is_err());
     }
+
+    fn build_test_tar_gz(
+        archive_path: &Path,
+        manifest: Option<&PackageManifest>,
+        files: &[(&str, &[u8])],
+    ) {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let tar_file = File::create(archive_path).unwrap();
+        let enc = GzEncoder::new(tar_file, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+
+        if let Some(m) = manifest {
+            let manifest_bytes = serde_json::to_vec(m).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest_bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "manifest.json", &manifest_bytes[..])
+                .unwrap();
+        }
+
+        for (rel_path, content) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, rel_path, &content[..])
+                .unwrap();
+        }
+
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn sample_manifest(name: &str, version: &str, deps: Option<Vec<String>>) -> PackageManifest {
+        PackageManifest {
+            name: name.to_string(),
+            version: version.to_string(),
+            description: "test pkg".to_string(),
+            author: "alice".to_string(),
+            checksum: None,
+            targets: None,
+            dependencies: deps,
+            signature: None,
+            is_deprecated: false,
+            deprecation_message: None,
+        }
+    }
+
+    #[test]
+    fn test_install_remove_and_collision_detection() {
+        let base = std::env::temp_dir().join(format!("pkgd_install_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        let pkg_a_tar = base.join("pkg-a.tar.gz");
+        build_test_tar_gz(
+            &pkg_a_tar,
+            Some(&sample_manifest("@acme/alpha", "1.0.0", None)),
+            &[("./bin/alpha", b"alpha-v1")],
+        );
+
+        install_package(&pkg_a_tar, &root, false, Some("beta".to_string())).unwrap();
+        assert_eq!(fs::read(root.join("bin/alpha")).unwrap(), b"alpha-v1");
+        assert!(!root.join("manifest.json").exists());
+
+        let db_record: LocalPackageRecord = serde_json::from_reader(
+            File::open(get_db_dir(&root).join("@acme/alpha.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db_record.channel.as_deref(), Some("beta"));
+
+        // Different package colliding on bin/alpha must be rejected
+        let pkg_b_tar = base.join("pkg-b.tar.gz");
+        build_test_tar_gz(
+            &pkg_b_tar,
+            Some(&sample_manifest("@acme/bravo", "1.0.0", None)),
+            &[("bin/alpha", b"hijack")],
+        );
+        let err = install_package(&pkg_b_tar, &root, false, None).unwrap_err();
+        assert!(err.to_string().contains("FILE COLLISION DETECTED"));
+        assert_eq!(fs::read(root.join("bin/alpha")).unwrap(), b"alpha-v1");
+
+        // Same package upgrading its own file must succeed
+        let pkg_a_v2_tar = base.join("pkg-a-v2.tar.gz");
+        build_test_tar_gz(
+            &pkg_a_v2_tar,
+            Some(&sample_manifest("@acme/alpha", "2.0.0", None)),
+            &[("bin/alpha", b"alpha-v2")],
+        );
+        install_package(&pkg_a_v2_tar, &root, false, None).unwrap();
+        assert_eq!(fs::read(root.join("bin/alpha")).unwrap(), b"alpha-v2");
+
+        // Remove cleans up file, empty parent dir, and DB record
+        remove_package("@acme/alpha", &root).unwrap();
+        assert!(!root.join("bin/alpha").exists());
+        assert!(!root.join("bin").exists());
+        assert!(!get_db_dir(&root).join("@acme/alpha.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_autoremove_prunes_orphans_only() {
+        let base = std::env::temp_dir().join(format!("pkgd_autoremove_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        let dep_needed = base.join("dep-needed.tar.gz");
+        build_test_tar_gz(
+            &dep_needed,
+            Some(&sample_manifest("libfoo", "1.0.0", None)),
+            &[("lib/libfoo.so", b"foo")],
+        );
+        install_package(&dep_needed, &root, true, None).unwrap();
+
+        let dep_orphan = base.join("dep-orphan.tar.gz");
+        build_test_tar_gz(
+            &dep_orphan,
+            Some(&sample_manifest("libbar", "1.0.0", None)),
+            &[("lib/libbar.so", b"bar")],
+        );
+        install_package(&dep_orphan, &root, true, None).unwrap();
+
+        let app_tar = base.join("app.tar.gz");
+        build_test_tar_gz(
+            &app_tar,
+            Some(&sample_manifest(
+                "myapp",
+                "1.0.0",
+                Some(vec!["libfoo@1.0.0".to_string()]),
+            )),
+            &[("bin/myapp", b"app")],
+        );
+        install_package(&app_tar, &root, false, None).unwrap();
+
+        autoremove_packages(&root).unwrap();
+
+        assert!(root.join("bin/myapp").exists());
+        assert!(root.join("lib/libfoo.so").exists());
+        assert!(!root.join("lib/libbar.so").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

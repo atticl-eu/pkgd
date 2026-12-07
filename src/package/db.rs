@@ -173,6 +173,10 @@ mod tests {
         let owned = collect_owned_files(&db_dir);
         assert_eq!(owned.get("bin/tool").map(String::as_str), Some("@acme/tool"));
 
+        let lock_file = acquire_lock(&tmp).unwrap();
+        assert!(db_dir.join(".pkgd.lock").exists());
+        drop(lock_file);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
