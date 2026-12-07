@@ -1,11 +1,10 @@
 use super::auth::get_credentials_path;
-use super::db::get_db_dir;
+use super::db::{get_db_dir, TargetRoot};
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
 use serde::Deserialize;
 use std::convert::TryInto;
 use std::fs;
-use std::path::Path;
 
 #[derive(Deserialize)]
 struct KeyInfo {
@@ -37,7 +36,7 @@ pub(crate) fn verify_signature(
     tarball_bytes: &[u8],
     sig_hex: &str,
     author: &str,
-    target_root: &Path,
+    target_root: &TargetRoot,
     registry_url: &str,
 ) -> Result<()> {
     println!("Verifying Ed25519 signature for author '{}'...", author);
@@ -169,7 +168,8 @@ mod tests {
         let signing_key = SigningKey::generate(&mut csprng);
         let verifying_key = VerifyingKey::from(&signing_key);
 
-        let keys_dir = get_db_dir(&tmp).join("keys").join("alice");
+        let target = TargetRoot::user_prefix(&tmp);
+        let keys_dir = get_db_dir(&target).join("keys").join("alice");
         fs::create_dir_all(&keys_dir).unwrap();
         fs::write(
             keys_dir.join("default.pub"),
@@ -180,7 +180,7 @@ mod tests {
         let payload = b"hello pkgd archive bytes";
         let sig_hex = hex::encode(signing_key.sign(payload).to_bytes());
 
-        verify_signature(payload, &sig_hex, "alice", &tmp, "http://127.0.0.1:0").unwrap();
+        verify_signature(payload, &sig_hex, "alice", &target, "http://127.0.0.1:0").unwrap();
 
         // Tampered payload should fail
         assert!(!verify_with_pub_hex(
@@ -190,9 +190,9 @@ mod tests {
         ));
 
         // Wrong author/missing key + unreachable registry must error
-        assert!(verify_signature(payload, &sig_hex, "bob", &tmp, "http://127.0.0.1:1").is_err());
+        assert!(verify_signature(payload, &sig_hex, "bob", &target, "http://127.0.0.1:1").is_err());
         // Invalid hex signature must error
-        assert!(verify_signature(payload, "not-hex", "alice", &tmp, "http://127.0.0.1:1").is_err());
+        assert!(verify_signature(payload, "not-hex", "alice", &target, "http://127.0.0.1:1").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -17,7 +17,7 @@ pub use channels::{
 };
 pub use crypto::generate_keys;
 #[allow(unused_imports)]
-pub use db::{acquire_lock, collect_owned_files, get_db_dir, list_packages};
+pub use db::{acquire_lock, collect_owned_files, get_db_dir, list_packages, TargetRoot};
 pub use install::{
     autoremove_packages, download_and_install_package, install_package, remove_package,
     update_packages,
@@ -95,6 +95,10 @@ pub struct PackageManifest {
     pub is_deprecated: bool,
     #[serde(default)]
     pub deprecation_message: Option<String>,
+    #[serde(default)]
+    pub post_install: Option<String>,
+    #[serde(default)]
+    pub post_remove: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

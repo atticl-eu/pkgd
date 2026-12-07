@@ -7,15 +7,41 @@ use std::path::{Path, PathBuf};
 
 pub(crate) static LOCAL_INSTALL_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn get_db_dir(target_root: &Path) -> PathBuf {
-    if target_root == Path::new("/") {
-        PathBuf::from("/var/lib/pkgd/installed")
-    } else {
-        target_root.join("share/pkgd/installed")
+#[derive(Debug, Clone)]
+pub struct TargetRoot {
+    pub path: PathBuf,
+    pub is_sysroot: bool,
+}
+
+impl TargetRoot {
+    pub fn sysroot(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            is_sysroot: true,
+        }
+    }
+
+    pub fn user_prefix(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            is_sysroot: false,
+        }
+    }
+
+    pub fn db_dir(&self) -> PathBuf {
+        if self.is_sysroot || self.path == Path::new("/") {
+            self.path.join("var/lib/pkgd/installed")
+        } else {
+            self.path.join("share/pkgd/installed")
+        }
     }
 }
 
-pub fn acquire_lock(target_root: &Path) -> Result<File> {
+pub fn get_db_dir(target_root: &TargetRoot) -> PathBuf {
+    target_root.db_dir()
+}
+
+pub fn acquire_lock(target_root: &TargetRoot) -> Result<File> {
     let db_dir = get_db_dir(target_root);
     let _ = std::fs::create_dir_all(&db_dir);
 
@@ -40,7 +66,7 @@ pub fn acquire_lock(target_root: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(crate) fn get_all_installed_records(target_root: &Path) -> Result<Vec<LocalPackageRecord>> {
+pub(crate) fn get_all_installed_records(target_root: &TargetRoot) -> Result<Vec<LocalPackageRecord>> {
     let mut records = Vec::new();
     let db_dir = get_db_dir(target_root);
     if !db_dir.exists() {
@@ -92,7 +118,7 @@ pub fn collect_owned_files(db_dir: &Path) -> HashMap<String, String> {
     owned
 }
 
-pub fn list_packages(target_root: &Path) -> Result<()> {
+pub fn list_packages(target_root: &TargetRoot) -> Result<()> {
     let db_dir = get_db_dir(target_root);
 
     if !db_dir.exists() {
@@ -127,11 +153,15 @@ mod tests {
     #[test]
     fn test_get_db_dir_system_and_user_roots() {
         assert_eq!(
-            get_db_dir(Path::new("/")),
+            TargetRoot::sysroot("/mnt/os").db_dir(),
+            PathBuf::from("/mnt/os/var/lib/pkgd/installed")
+        );
+        assert_eq!(
+            TargetRoot::sysroot("/").db_dir(),
             PathBuf::from("/var/lib/pkgd/installed")
         );
         assert_eq!(
-            get_db_dir(Path::new("/home/alice/.local")),
+            TargetRoot::user_prefix("/home/alice/.local").db_dir(),
             PathBuf::from("/home/alice/.local/share/pkgd/installed")
         );
     }
@@ -140,7 +170,8 @@ mod tests {
     fn test_collect_owned_files_and_records() {
         let tmp = std::env::temp_dir().join(format!("pkgd_db_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let db_dir = get_db_dir(&tmp);
+        let target = TargetRoot::user_prefix(&tmp);
+        let db_dir = get_db_dir(&target);
         fs::create_dir_all(db_dir.join("@acme")).unwrap();
 
         let rec = LocalPackageRecord {
@@ -155,6 +186,8 @@ mod tests {
                 signature: None,
                 is_deprecated: false,
                 deprecation_message: None,
+                post_install: None,
+                post_remove: None,
             },
             files: vec!["bin/tool".to_string()],
             installed_as_dependency: false,
@@ -164,14 +197,14 @@ mod tests {
         let f = File::create(db_dir.join("@acme/tool.json")).unwrap();
         serde_json::to_writer(f, &rec).unwrap();
 
-        let records = get_all_installed_records(&tmp).unwrap();
+        let records = get_all_installed_records(&target).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].manifest.name, "@acme/tool");
 
         let owned = collect_owned_files(&db_dir);
         assert_eq!(owned.get("bin/tool").map(String::as_str), Some("@acme/tool"));
 
-        let lock_file = acquire_lock(&tmp).unwrap();
+        let lock_file = acquire_lock(&target).unwrap();
         assert!(db_dir.join(".pkgd.lock").exists());
         drop(lock_file);
 
