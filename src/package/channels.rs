@@ -79,8 +79,8 @@ pub fn channel_list(pkg: &str) -> Result<()> {
     }
 
     println!(
-        "{:<15} {:<12} {:<15} {:<10} {}",
-        "CHANNEL", "VISIBILITY", "ENROLLMENT", "ROLLOUT", "TARGET VERSION"
+        "{:<15} {:<12} {:<15} {:<10} TARGET VERSION",
+        "CHANNEL", "VISIBILITY", "ENROLLMENT", "ROLLOUT"
     );
     println!("{}", "-".repeat(70));
     for ch in channels {
@@ -288,8 +288,8 @@ pub fn channel_requests(pkg: &str, channel: &str) -> Result<()> {
     }
 
     println!(
-        "{:<16} {:<12} {:<24} {:<25} {}",
-        "USER", "STATUS", "BADGES", "NOTE", "UPDATED"
+        "{:<16} {:<12} {:<24} {:<25} UPDATED",
+        "USER", "STATUS", "BADGES", "NOTE"
     );
     println!("{}", "-".repeat(85));
     for req in requests {

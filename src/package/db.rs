@@ -24,6 +24,7 @@ pub fn acquire_lock(target_root: &Path) -> Result<File> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)?;
 
     println!("Acquiring exclusive database lock...");
@@ -59,11 +60,10 @@ pub(crate) fn get_all_installed_records(target_root: &Path) -> Result<Vec<LocalP
                 if path.file_name().and_then(|s| s.to_str()) == Some(".pkgd.lock") {
                     continue;
                 }
-                if let Ok(file) = File::open(&path) {
-                    if let Ok(record) = serde_json::from_reader::<_, LocalPackageRecord>(file) {
+                if let Ok(file) = File::open(&path)
+                    && let Ok(record) = serde_json::from_reader::<_, LocalPackageRecord>(file) {
                         records.push(record);
                     }
-                }
             }
         }
     }
@@ -79,15 +79,13 @@ pub fn collect_owned_files(db_dir: &Path) -> HashMap<String, String> {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                    if let Ok(file) = File::open(&path) {
-                        if let Ok(record) = serde_json::from_reader::<_, LocalPackageRecord>(file) {
+                } else if path.extension().and_then(|e| e.to_str()) == Some("json")
+                    && let Ok(file) = File::open(&path)
+                        && let Ok(record) = serde_json::from_reader::<_, LocalPackageRecord>(file) {
                             for f in record.files {
                                 owned.insert(f, record.manifest.name.clone());
                             }
                         }
-                    }
-                }
             }
         }
     }
@@ -108,7 +106,7 @@ pub fn list_packages(target_root: &Path) -> Result<()> {
         return Ok(());
     }
 
-    println!("{:<30} {:<12} {}", "PACKAGE", "VERSION", "DESCRIPTION");
+    println!("{:<30} {:<12} DESCRIPTION", "PACKAGE", "VERSION");
     println!("{}", "-".repeat(70));
 
     for record in records {

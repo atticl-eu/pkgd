@@ -51,15 +51,13 @@ pub(crate) fn verify_signature(
     if author_keys_dir.exists() {
         for entry in fs::read_dir(&author_keys_dir)? {
             let path = entry?.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("pub") {
-                if let Ok(pub_hex) = fs::read_to_string(&path) {
-                    if verify_with_pub_hex(tarball_bytes, &signature, &pub_hex) {
+            if path.extension().and_then(|s| s.to_str()) == Some("pub")
+                && let Ok(pub_hex) = fs::read_to_string(&path)
+                    && verify_with_pub_hex(tarball_bytes, &signature, &pub_hex) {
                         verified = true;
                         println!("Signature verified against local trusted key.");
                         break;
                     }
-                }
-            }
         }
     }
 
@@ -73,7 +71,7 @@ pub(crate) fn verify_signature(
 
             match serde_json::from_str::<AuthorKeysResponse>(&raw_text) {
                 Ok(keys_data) => {
-                    let _ = fs::create_dir_all(&author_keys_dir)?;
+                    fs::create_dir_all(&author_keys_dir)?;
 
                     for key_info in keys_data.keys.iter() {
                         if verify_with_pub_hex(tarball_bytes, &signature, &key_info.key) {

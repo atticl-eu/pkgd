@@ -129,7 +129,7 @@ pub fn login(token: Option<String>) -> Result<()> {
 
     let cred_path = get_credentials_path()?;
     if let Some(parent) = cred_path.parent() {
-        let _ = fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)?;
     }
 
     let _ = fs::write(&cred_path, final_token.trim());

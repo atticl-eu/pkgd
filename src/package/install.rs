@@ -166,14 +166,13 @@ fn verify_downloaded_archive(
     }
     println!("Checksum verified successfully.");
 
-    if let Some(sig_hex) = expected_signature {
-        if let Err(e) =
+    if let Some(sig_hex) = expected_signature
+        && let Err(e) =
             verify_signature(&tarball_bytes, sig_hex, author, target_root, registry_url)
         {
             let _ = fs::remove_file(tmp_archive_path);
             return Err(e);
         }
-    }
 
     Ok(())
 }
@@ -281,9 +280,9 @@ fn resolve_and_install(
         channel,
     )?;
 
-    if db_file_path.exists() {
-        if let Ok(file) = File::open(&db_file_path) {
-            if let Ok(local_record) = serde_json::from_reader::<_, LocalPackageRecord>(file) {
+    if db_file_path.exists()
+        && let Ok(file) = File::open(&db_file_path)
+            && let Ok(local_record) = serde_json::from_reader::<_, LocalPackageRecord>(file) {
                 let target_channel = channel.unwrap_or("stable");
                 let current_channel = local_record.channel.as_deref().unwrap_or("stable");
                 if local_record.manifest.version == manifest.version
@@ -297,8 +296,6 @@ fn resolve_and_install(
                     return Ok(());
                 }
             }
-        }
-    }
 
     println!(
         "Found remote package: {} ({})",
@@ -466,11 +463,10 @@ pub fn install_package(
     let owned_files = collect_owned_files(&get_db_dir(target_root));
     let mut collisions = Vec::new();
     for (rel_path, dest_path) in candidate_files {
-        if let Some(owner) = owned_files.get(&rel_path) {
-            if owner != &manifest.name {
+        if let Some(owner) = owned_files.get(&rel_path)
+            && owner != &manifest.name {
                 collisions.push(format!("{} (owned by '{}')", dest_path.display(), owner));
             }
-        }
     }
 
     if !collisions.is_empty() {
@@ -510,10 +506,10 @@ pub fn install_package(
                 }
 
                 if entry.header().entry_type().is_dir() {
-                    let _ = std::fs::create_dir_all(&dest_path)?;
+                    std::fs::create_dir_all(&dest_path)?;
                 } else {
                     if let Some(parent) = dest_path.parent() {
-                        let _ = std::fs::create_dir_all(parent)?;
+                        std::fs::create_dir_all(parent)?;
                     }
 
                     // Unlink existing file first so replacing a running binary (e.g. pkgd) avoids ETXTBSY

@@ -23,12 +23,17 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Run cargo check
         run: cargo check --all-targets
+
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run cargo test
         run: cargo test --verbose

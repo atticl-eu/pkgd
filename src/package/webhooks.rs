@@ -50,7 +50,7 @@ pub fn webhook_list(target: &str) -> Result<()> {
         return Ok(());
     }
 
-    println!("{:<6} {:<45} {}", "ID", "URL", "EVENTS");
+    println!("{:<6} {:<45} EVENTS", "ID", "URL");
     println!("{}", "-".repeat(75));
     for h in hooks {
         println!("{:<6} {:<45} {}", h.id, h.url, h.events.join(", "));

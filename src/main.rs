@@ -333,7 +333,7 @@ fn main() -> Result<()> {
             
             if pkg_name.ends_with(".tar.gz") && package_path.exists() {
                 println!("Installing from local file: {:?}", package_path);
-                package::install_package(&package_path, &target_root, false, Some(channel.clone()))?;
+                package::install_package(package_path, &target_root, false, Some(channel.clone()))?;
             } else {
                 println!("Searching remote registry for: {} (channel: {})", pkg_name, channel);
                 package::download_and_install_package(&pkg_name, &target_root, Some(channel))?;

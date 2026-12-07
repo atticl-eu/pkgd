@@ -65,11 +65,10 @@ pub fn get_host_target() -> String {
 }
 
 pub(crate) fn parse_identifier(id: &str) -> (&str, Option<&str>) {
-    if let Some(idx) = id.rfind('@') {
-        if idx > 0 {
+    if let Some(idx) = id.rfind('@')
+        && idx > 0 {
             return (&id[..idx], Some(&id[idx + 1..]));
         }
-    }
     (id, None)
 }
 

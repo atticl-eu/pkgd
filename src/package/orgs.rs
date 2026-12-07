@@ -116,8 +116,8 @@ pub fn org_list() -> Result<()> {
     }
 
     println!(
-        "{:<20} {:<25} {:<10} {:<10} {}",
-        "ORGANIZATION", "DISPLAY NAME", "MEMBERS", "PACKAGES", "VERIFIED"
+        "{:<20} {:<25} {:<10} {:<10} VERIFIED",
+        "ORGANIZATION", "DISPLAY NAME", "MEMBERS", "PACKAGES"
     );
     println!("{}", "-".repeat(75));
     for org in orgs {
@@ -252,7 +252,7 @@ pub fn org_members(name: &str) -> Result<()> {
     }
 
     let members: Vec<OrgMemberItem> = res.json().context("Failed to parse members list")?;
-    println!("{:<20} {:<15} {}", "USERNAME", "ROLE", "BADGES");
+    println!("{:<20} {:<15} BADGES", "USERNAME", "ROLE");
     println!("{}", "-".repeat(50));
     for m in members {
         println!("{:<20} {:<15} {}", m.username, m.role, m.badges.join(", "));
@@ -416,8 +416,8 @@ pub fn org_tokens(name: &str) -> Result<()> {
     }
 
     println!(
-        "{:<34} {:<20} {:<15} {}",
-        "TOKEN ID", "NAME", "PREFIX", "SCOPES"
+        "{:<34} {:<20} {:<15} SCOPES",
+        "TOKEN ID", "NAME", "PREFIX"
     );
     println!("{}", "-".repeat(80));
     for t in tokens {

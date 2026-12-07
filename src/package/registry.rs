@@ -58,8 +58,8 @@ pub fn search_packages(query: &str) -> Result<()> {
     }
 
     println!(
-        "{:<28} {:<12} {:<16} {}",
-        "PACKAGE", "VERSION", "AUTHOR", "DESCRIPTION"
+        "{:<28} {:<12} {:<16} DESCRIPTION",
+        "PACKAGE", "VERSION", "AUTHOR"
     );
     println!("{}", "-".repeat(80));
     for pkg in results {
@@ -113,18 +113,17 @@ pub fn info_package(pkg: &str, channel: Option<&str>) -> Result<()> {
             .unwrap_or("No reason specified");
         println!("Deprecated:   YES ({})", msg);
     }
-    if let Some(deps) = &manifest.dependencies {
-        if !deps.is_empty() {
+    if let Some(deps) = &manifest.dependencies
+        && !deps.is_empty() {
             println!("Dependencies: {}", deps.join(", "));
         }
-    }
 
     // Fetch channels
     let ch_url = format!("{}/api/v1/packages/{}/channels", registry_url, pkg);
-    if let Ok(ch_res) = with_optional_auth(client.get(&ch_url)).send() {
-        if ch_res.status().is_success() {
-            if let Ok(channels) = ch_res.json::<Vec<PackageChannelItem>>() {
-                if !channels.is_empty() {
+    if let Ok(ch_res) = with_optional_auth(client.get(&ch_url)).send()
+        && ch_res.status().is_success()
+            && let Ok(channels) = ch_res.json::<Vec<PackageChannelItem>>()
+                && !channels.is_empty() {
                     println!("\nChannels:");
                     for c in channels {
                         println!(
@@ -136,16 +135,13 @@ pub fn info_package(pkg: &str, channel: Option<&str>) -> Result<()> {
                         );
                     }
                 }
-            }
-        }
-    }
 
     // Fetch yanked versions
     let yank_url = format!("{}/api/v1/packages/{}/yanks", registry_url, pkg);
-    if let Ok(y_res) = client.get(&yank_url).send() {
-        if y_res.status().is_success() {
-            if let Ok(yanks) = y_res.json::<Vec<YankListItem>>() {
-                if !yanks.is_empty() {
+    if let Ok(y_res) = client.get(&yank_url).send()
+        && y_res.status().is_success()
+            && let Ok(yanks) = y_res.json::<Vec<YankListItem>>()
+                && !yanks.is_empty() {
                     println!("\nYanked Versions:");
                     for y in yanks {
                         if y.reason.is_empty() {
@@ -155,9 +151,6 @@ pub fn info_package(pkg: &str, channel: Option<&str>) -> Result<()> {
                         }
                     }
                 }
-            }
-        }
-    }
 
     Ok(())
 }
