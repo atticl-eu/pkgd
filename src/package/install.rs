@@ -571,6 +571,7 @@ pub fn install_package(
     let mut archive = Archive::new(tar_gz);
 
     let mut installed_files = Vec::new();
+    let mut file_checksums = std::collections::HashMap::new();
 
     let extraction_result: Result<()> = (|| {
         for entry in archive.entries()? {
@@ -609,6 +610,13 @@ pub fn install_package(
                     println!("Extracted: {:?}", dest_path);
 
                     if let Some(path_str) = mapped_path.to_str() {
+                        if !entry.header().entry_type().is_symlink()
+                            && let Ok(meta) = dest_path.symlink_metadata()
+                            && meta.is_file()
+                        {
+                            let digest = super::db::sha256_file(&dest_path)?;
+                            file_checksums.insert(path_str.to_string(), digest);
+                        }
                         installed_files.push(path_str.to_string());
                     }
                 }
@@ -654,15 +662,22 @@ pub fn install_package(
         bail!("Installation failed and was rolled back safely: {}", e);
     }
 
+    let db_dir = get_db_dir(target_root);
+    let db_file_path = db_dir.join(format!("{}.json", manifest.name));
+    let was_pinned = fs::File::open(&db_file_path)
+        .ok()
+        .and_then(|f| serde_json::from_reader::<_, LocalPackageRecord>(f).ok())
+        .map(|r| r.pinned)
+        .unwrap_or(false);
+
     let record = LocalPackageRecord {
         manifest: manifest.clone(),
         files: installed_files,
         installed_as_dependency,
         channel: channel.or_else(|| Some("stable".to_string())),
+        pinned: was_pinned,
+        file_checksums,
     };
-
-    let db_dir = get_db_dir(target_root);
-    let db_file_path = db_dir.join(format!("{}.json", record.manifest.name));
 
     if let Some(parent) = db_file_path.parent() {
         fs::create_dir_all(parent)?;
@@ -707,6 +722,14 @@ pub fn update_packages(
             },
             Err(_) => continue,
         };
+
+        if local_record.pinned {
+            println!(
+                "Skipping {} (pinned at v{}). Run 'pkgd unpin {}' to allow updates.",
+                pkg_name, local_record.manifest.version, pkg_name
+            );
+            continue;
+        }
 
         let active_channel = override_channel
             .or(local_record.channel.as_deref())

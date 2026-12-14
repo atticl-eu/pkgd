@@ -17,7 +17,10 @@ pub use channels::{
 };
 pub use crypto::generate_keys;
 #[allow(unused_imports)]
-pub use db::{acquire_lock, collect_owned_files, get_db_dir, list_packages, TargetRoot};
+pub use db::{
+    acquire_lock, collect_owned_files, get_db_dir, list_packages, pin_package, verify_packages,
+    TargetRoot,
+};
 pub use install::{
     autoremove_packages, download_and_install_package, install_package, remove_package,
     update_packages,
@@ -109,6 +112,10 @@ pub struct LocalPackageRecord {
     pub installed_as_dependency: bool,
     #[serde(default)]
     pub channel: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub file_checksums: HashMap<String, String>,
 }
 
 #[allow(dead_code)]

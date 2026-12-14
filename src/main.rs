@@ -2,7 +2,7 @@ mod package;
 
 use anyhow::{Context, Result, bail};
 use clap::builder::styling::{AnsiColor, Effects, Styles};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use directories::BaseDirs;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,9 @@ const MAIN_COMMANDS_HELP: &str = "\x1b[1;35mPackage Management:\x1b[0m
   \x1b[1;36mupdate\x1b[0m       Update one or all installed packages
   \x1b[1;36mremove\x1b[0m       Uninstall an installed package
   \x1b[1;36mlist\x1b[0m         List all locally installed packages
+  \x1b[1;36mpin\x1b[0m          Pin a package to prevent automatic updates
+  \x1b[1;36munpin\x1b[0m        Unpin a package to allow updates again
+  \x1b[1;36mverify\x1b[0m       Verify installed package files and checksums
   \x1b[1;36mautoremove\x1b[0m   Remove unused orphaned dependencies
 
 \x1b[1;35mDiscovery:\x1b[0m
@@ -43,6 +46,7 @@ const MAIN_COMMANDS_HELP: &str = "\x1b[1;35mPackage Management:\x1b[0m
   \x1b[1;36mlogout\x1b[0m       Clear saved local credentials
   \x1b[1;36mwhoami\x1b[0m       Show the currently authenticated user, role, and badges
   \x1b[1;36mkeygen\x1b[0m       Generate an Ed25519 keypair for signing packages
+  \x1b[1;36mcompletions\x1b[0m  Generate shell completion scripts (bash, zsh, fish, etc.)
 
 Run \x1b[1;36mpkgd <command> --help\x1b[0m for options and subcommands.";
 
@@ -101,6 +105,17 @@ enum Commands {
     Keygen,
     /// Remove unused orphaned dependencies
     Autoremove,
+    /// Pin an installed package to prevent updates
+    Pin { package_name: String },
+    /// Unpin a previously pinned package
+    Unpin { package_name: String },
+    /// Verify installed package files and SHA-256 checksums
+    Verify { package_name: Option<String> },
+    /// Generate shell completion scripts
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Manage release channels, rollouts, and beta access
     Channel {
         #[command(subcommand)]
@@ -413,6 +428,29 @@ fn main() -> Result<()> {
                 package::acquire_lock(&target_root).context("Failed to acquire database lock.")?;
             package::autoremove_packages(&target_root)?;
         }
+        Commands::Pin { package_name } => {
+            if !is_root() && target_root.path == Path::new("/") {
+                bail!("You must run 'pin' with sudo privileges to modify the system root");
+            }
+            let _lock =
+                package::acquire_lock(&target_root).context("Failed to acquire database lock.")?;
+            package::pin_package(package_name, &target_root, true)?;
+        }
+        Commands::Unpin { package_name } => {
+            if !is_root() && target_root.path == Path::new("/") {
+                bail!("You must run 'unpin' with sudo privileges to modify the system root");
+            }
+            let _lock =
+                package::acquire_lock(&target_root).context("Failed to acquire database lock.")?;
+            package::pin_package(package_name, &target_root, false)?;
+        }
+        Commands::Verify { package_name } => {
+            package::verify_packages(package_name.as_deref(), &target_root)?;
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(*shell, &mut cmd, "pkgd", &mut std::io::stdout());
+        }
         Commands::Channel { command } => match command {
             ChannelCommands::List { pkg } => {
                 package::channel_list(pkg)?;
@@ -626,6 +664,25 @@ mod tests {
             }
             _ => panic!("expected Channel Create"),
         }
+
+        let cli = Cli::try_parse_from(["pkgd", "pin", "@acme/tool"]).unwrap();
+        assert!(matches!(cli.command, Commands::Pin { package_name } if package_name == "@acme/tool"));
+
+        let cli = Cli::try_parse_from(["pkgd", "unpin", "@acme/tool"]).unwrap();
+        assert!(
+            matches!(cli.command, Commands::Unpin { package_name } if package_name == "@acme/tool")
+        );
+
+        let cli = Cli::try_parse_from(["pkgd", "verify"]).unwrap();
+        assert!(matches!(cli.command, Commands::Verify { package_name: None }));
+
+        let cli = Cli::try_parse_from(["pkgd", "completions", "bash"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Completions {
+                shell: clap_complete::Shell::Bash
+            }
+        ));
 
         let cli = Cli::try_parse_from([
             "pkgd",
