@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - unsecure-test
   pull_request:
     branches:
       - main
